@@ -1,6 +1,18 @@
+﻿# Runtime transient locks, caches, and optional >100MB GPU weights
 __pycache__/
 *.pyc
-*.gguf
-*.part*
-venv/
+*.db-wal
+*.db-shm
+write.lock
+*.tmp-*
+database/abl/staging/
+database/abl/cache/
+database/user/backups/
+database/user/account-instance-id
+database/update/instance.key
+ext_runtime/ocr_core/models/nuqta/*.gguf
+ext_runtime/ocr_core/models/nuqta/*.part*
 
+*.gguf
+venv/
+*.log
