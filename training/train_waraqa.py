@@ -37,10 +37,10 @@ from reader import (
     load_tsv_lines,
     load_warm_start,
     save_checkpoint,
-    save_safetensors,
     width_batches,
 )
 from quantize import export_fp16_weights
+from waraqa_resume import load_progress, restore_progress, save_progress
 from model_checks import (WARAQA_SPLITS, atomic_copy, benchmark_onnx, fingerprint,
                           improves, read_labels)
 
@@ -174,6 +174,13 @@ def main() -> int:
     # Never reuse the cache from before the reference-book overlap was removed.
     cache_pt = RUN_DIR / "cached_waraqa_datasets.pt"
     manifest = {k: fingerprint(DATA_ROOT / k / "labels.tsv") for k in labels}
+    progress = RUN_DIR / "training-progress.pt"
+    run = {
+        "format": 1, "labels": manifest, "epoch2": fingerprint(epoch2),
+        "base": fingerprint(BASE_SAFETENSORS), "ctc_device": ctc_device,
+        "device": device, "max_pixels": max_pixels, "seed": seed,
+    }
+    saved = load_progress(progress, run)
     cached = torch.load(cache_pt, weights_only=False) if cache_pt.is_file() else {}
     if cached.get("manifest") != manifest:
         print("[data] Decoding cleaned splits...", flush=True)
@@ -208,7 +215,9 @@ def main() -> int:
 
     model = from_checkpoint(epoch2)
     epoch2_metrics = evaluate_all(model)
-    if fingerprint(resume_ckpt) == fingerprint(epoch2):
+    if saved is not None:
+        start_metrics = saved["start_metrics"]
+    elif fingerprint(resume_ckpt) == run["epoch2"]:
         start_metrics = epoch2_metrics
     else:
         del model
@@ -277,7 +286,17 @@ def main() -> int:
 
     fp32_onnx_path = RUN_DIR / "waraqa-fp32.onnx"
 
-    for epoch in range(1, epochs + 1):
+    if saved is not None:
+        restore_progress(saved, model=model, optimizer=optimizer, scaler=scaler, augmentation_rng=aug_rng)
+        history = saved["history"]
+        global_step = saved["step"]
+        best_state = saved["best"]
+        best_val_cer = history[-1]["best_val_strict_cer"]
+        ema_state = {k: v.to(device) for k, v in saved["ema"].items()}
+        del saved
+        print(f"[resume] Completed epoch {history[-1]['epoch']}/10, optimizer step {global_step}", flush=True)
+
+    for epoch in range(3 + len(history), 3 + epochs):
         ep_t0 = time.perf_counter()
         model.train()
         for m in model.modules():
@@ -378,9 +397,6 @@ def main() -> int:
         if improved:
             best_val_cer = chosen_val["cer_strict_pct"]
             best_state = {k: v.detach().cpu().clone() for k, v in chosen_weights.items()}
-            model.load_state_dict(best_state)
-            save_safetensors(model, alphabet, line_height, max_width, fp32_onnx_path, "v1-shamela-3.2")
-            model.to(device)
 
         model.load_state_dict(live_backup)
         ep_sec = time.perf_counter() - ep_t0
@@ -393,9 +409,12 @@ def main() -> int:
             "best_val_strict_cer": best_val_cer,
             "seconds": round(ep_sec, 1),
         })
+        save_progress(progress, run=run, model=model, optimizer=optimizer, scaler=scaler,
+                      ema=ema_state, best=best_state, history=history, step=global_step,
+                      augmentation_rng=aug_rng, start_metrics=start_metrics)
         mark = " *BEST*" if improved else ""
         print(
-            f"Epoch {epoch:02d}/{epochs} ({ep_sec:.1f}s, loss={avg_loss:.4f}, lr={optimizer.param_groups[-1]['lr']:.2e}) -> "
+            f"Epoch {epoch:02d}/10 ({ep_sec:.1f}s, loss={avg_loss:.4f}, lr={optimizer.param_groups[-1]['lr']:.2e}) -> "
             f"val_live={live_val['cer_strict_pct']:.2f}% | val_ema={ema_val['cer_strict_pct']:.2f}% ({chosen_tag}){mark}",
             flush=True,
         )
@@ -417,7 +436,10 @@ def main() -> int:
 
     # 4. Export FP32 ONNX -> Compress to FP16-weight ONNX (`v1.onnx`) -> Deploy & Verify with ONNX Runtime!
     print("\n[export] Exporting FP32 ONNX & FP16-weight production ONNX...", flush=True)
-    save_checkpoint(model, alphabet, line_height, max_width, fp32_onnx_path, "v1-shamela-3.2")
+    export_path = RUN_DIR / "candidate-fp32.onnx"
+    save_checkpoint(model, alphabet, line_height, max_width, export_path, "v1-shamela-3.2")
+    export_path.replace(fp32_onnx_path)
+    export_path.with_suffix(".safetensors").replace(resume_ckpt)
     fp16_onnx_path = RUN_DIR / "v1.onnx"
     export_fp16_weights(fp32_onnx_path, fp16_onnx_path, version="v1-shamela-3.2")
     # Score the actual FP16 file, not just its FP32 source. Release sessions
