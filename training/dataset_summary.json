@@ -1,0 +1,17 @@
+{
+  "elapsed_sec": 463.37,
+  "fonts_count": 50,
+  "waraqa_counts": {
+    "train": 19237,
+    "val": 1634,
+    "test_hard_turath": 994,
+    "test_manuscript": 720,
+    "test_print": 260
+  },
+  "nuqta_counts": {
+    "train": 5280,
+    "val": 460,
+    "test": 500
+  },
+  "test_book_113353_excluded": true
+}
