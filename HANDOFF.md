@@ -1,11 +1,7 @@
-# HANDOFF — المكتبة الشاملة المطورة 3.2 (اقرأ كاملًا قبل أي عمل)
+﻿# HANDOFF — المكتبة الشاملة المطورة 3.2 (اقرأ كاملًا قبل أي عمل)
 
-## 0. طبيعة هذا المستودع (مهم)
-المستودع يحتوي **فقط الملفات التي عُدّلت أو أُنشئت** (34 ملفًا) بنفس مساراتها النسبية داخل مجلد التطبيق، إضافة إلى `training/` وهذا الملف. **لا يحتوي** على التطبيق الكامل (قواعد البيانات، shamela.exe، بايثون، JRE، نماذج gguf/onnx الكبيرة، بيئة التدريب، صور البيانات). النسخة الكاملة العاملة موجودة محليًا:
-- التطبيق: `D:\Shamela-Mutawwara-3.2`
-- بيئة التدريب: `D:\shamela-3.2-training` (venv، datasets، nuqta_4b_hf، llama_tools، heritage_fonts، runs، backups)
-- الأصل للقراءة فقط (لا تعدّله): `C:\Users\ibrah\OneDrive\Desktop\Shamela-Mutawwara-3.1` و`D:\Shamela-Mutawwara-3.1`.
-إذا عملتَ على جهاز آخر فأعد البناء: انسخ 3.1 إلى مجلد 3.2 ثم انسخ ملفات المستودع فوقه بنفس المسارات.
+## 0. طبيعة هذا المستودع
+المستودع يحتوي الآن **المكتبة الشاملة المطورة 3.2 كاملة** (التطبيق، قواعد البيانات، ext_runtime مع بايثون، النماذج الصغيرة) بمساراتها الأصلية، إضافة إلى مجلد 	raining/ (سكربتات التدريب) وdocs/ وهذا الملف. **المستثنى فقط**: ملفات Nuqta بصيغة *.gguf (4GB، أكبر من حد GitHub)، وهي موجودة محليًا في D:\Shamela-Mutawwara-3.2\ext_runtime\ocr_core\models\nuqta\ ومصدرها 3.1 (راجع Assemble-Nuqta-Models.cmd)، وبيئة التدريب env وصور البيانات (أعد توليدها بسكربتات 	raining/). الملف layout.onnx (164MB) مخزّن عبر Git LFS (نفّذ git lfs install قبل الاستنساخ). النسخة العاملة المحلية: D:\Shamela-Mutawwara-3.2 وبيئة التدريب D:\shamela-3.2-training (venv، datasets، nuqta_4b_hf، llama_tools، heritage_fonts، runs، backups). الأصل للقراءة فقط (لا تعدّله): C:\Users\ibrah\OneDrive\Desktop\Shamela-Mutawwara-3.1 وD:\Shamela-Mutawwara-3.1. المجلد المحلي D:\Shamela-Mutawwara-3.2 هو نفسه مستودع git (origin جاهز)، فارفع منه مباشرة.
 
 ## 1. الصلاحيات
 أنت مخوَّل بالكامل بتعديل الملفات في المسارين المحليين أعلاه (3.2 فقط) وبعمل `git commit` و`git push` إلى `main` في هذا المستودع: https://github.com/ibrahimmu12k-commits/Shamela-Mutawwara-3.2 . بيانات الدخول محفوظة في Windows Credential Manager (git credential manager)، فلا تطلب رمزًا ولا تكتب أسرارًا في أي ملف. هوية الالتزام: `ibrahimmu12k-commits <ibrahimmu12k-commits@users.noreply.github.com>`. ارفع كل ملف تعدّله أو تنشئه بعد كل مرحلة منجزة (commit صغير ورسالة واضحة)، وتأكد أن كل ملف أقل من 100MB (ملفات `*.gguf` وvenv مستثناة في `.gitignore`؛ لا ترفع onnx أكبر من 95MB). مستودع الرفع المحلي المجهّز: `D:\shamela-3.2-github-export` (فيه .git وorigin جاهز؛ انسخ ملفاتك المعدّلة إليه بمساراتها النسبية ثم ارفع).
@@ -40,3 +36,4 @@
 - لا تحذف `library.zip.orig`، ولا تعدّل الطبقة الثانية (Layer 2) في `layers_store` فهي غير قابلة للتعديل.
 - لا تكتب أسرارًا في أي ملف. 
 - أجب بالعربية، واذكر النتائج بأرقام صريحة، ولا تدّعِ نجاحًا لم تتحقق منه.
+
