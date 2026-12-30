@@ -599,25 +599,25 @@ def compute_manuscript_band_cuts(
     return bands or [(0, h)]
 
 
-def _deduplicate_band_seams(band_texts: list[str]) -> list[str]:
+def _deduplicate_band_seams(band_texts: list[str], cuts=None, review=None) -> list[str]:
     """Remove duplicate boundary lines when two overlapping bands both transcribed a shared valley line."""
     cleaned_bands: list[list[str]] = []
-    for bt in band_texts:
+    for i, bt in enumerate(band_texts):
         lns = [ln.strip() for ln in (bt or "").splitlines() if ln.strip()]
         if not lns:
             continue
-        if cleaned_bands and cleaned_bands[-1]:
+        overlap = cuts is None or (i and cuts[i-1][1] > cuts[i][0])
+        if overlap and i and band_texts[i-1] and cleaned_bands and cleaned_bands[-1]:
             prev_last = cleaned_bands[-1][-1]
             curr_first = lns[0]
             p_base = "".join(c for c in prev_last if not unicodedata.combining(c) and not c.isspace())
             c_base = "".join(c for c in curr_first if not unicodedata.combining(c) and not c.isspace())
             if len(p_base) >= 8 and len(c_base) >= 8:
-                dist = Lev.normalized_distance(p_base, c_base)
-                if dist <= 0.22:
-                    # Keep the longer / more complete transcription of the shared boundary line
-                    if len(curr_first) > len(prev_last):
-                        cleaned_bands[-1][-1] = curr_first
+                if unicodedata.normalize("NFC", prev_last) == unicodedata.normalize("NFC", curr_first):
                     lns = lns[1:]
+                elif review is not None and Lev.normalized_distance(p_base, c_base) <= 0.22:
+                    # A difference of one letter can change a name. Retain both readings.
+                    review.append({"reason": "manuscript-seam-difference", "band": i + 1})
         if lns:
             cleaned_bands.append(lns)
     return ["\n".join(b) for b in cleaned_bands if b]
@@ -680,7 +680,7 @@ def transcribe_manuscript_page(
     matn_res = vlm_results[:marg_start_idx]
     marg_res = vlm_results[marg_start_idx:]
 
-    band_texts: list[str] = []
+    band_texts = [""] * len(bands_y)
     vlm_meta: dict[str, Any] = {}
     review = []
     for band_idx, ((by0, by1), res) in enumerate(zip(bands_y, matn_res)):
@@ -688,7 +688,7 @@ def transcribe_manuscript_page(
         if res.get("ok") and txt:
             if not vlm_meta:
                 vlm_meta = res
-            band_texts.append(txt)
+            band_texts[band_idx] = txt
         else:
             review.append({"reason": "manuscript-band-unreadable", "band": band_idx + 1})
             # Fine-tuned Waraqa line-level fallback for any unreadable/damaged band
@@ -709,9 +709,9 @@ def transcribe_manuscript_page(
                 ]
                 if fb_lines:
                     review[-1]["reason"] = "manuscript-band-waraqa"
-                    band_texts.append("\n".join(fb_lines))
+                    band_texts[band_idx] = "\n".join(fb_lines)
 
-    deduped_bands = _deduplicate_band_seams(band_texts)
+    deduped_bands = _deduplicate_band_seams(band_texts, bands_y, review)
     # Printed captions alone or a wholly failed VLM pass must not count
     # as a successful Nuqta manuscript. Allow the normal page path to retry.
     if not deduped_bands or not vlm_meta:
@@ -722,24 +722,24 @@ def transcribe_manuscript_page(
     note_parts: list[str] = []
 
     for h_txt in top_headers:
-        regions_out.append({"role": "header", "text": h_txt, "confidence": 97.5, "decision": "printed-plate-header"})
+        regions_out.append({"role": "header", "text": h_txt, "confidence": None, "decision": "printed-plate-header"})
         body_parts.append(h_txt)
 
     for b_txt in deduped_bands:
         clean_b = ocr_arbitrate.canonicalize_arabic_marks(b_txt)
         if clean_b:
-            regions_out.append({"role": "body", "text": clean_b, "confidence": 96.5, "decision": "nuqta-manuscript-band"})
+            regions_out.append({"role": "body", "text": clean_b, "confidence": None, "decision": "nuqta-manuscript-band"})
             body_parts.append(clean_b)
 
     for c_txt in bot_captions:
-        regions_out.append({"role": "body", "text": c_txt, "confidence": 98.0, "decision": "printed-plate-caption"})
+        regions_out.append({"role": "body", "text": c_txt, "confidence": None, "decision": "printed-plate-caption"})
         body_parts.append(c_txt)
 
     for idx, m_res in enumerate(marg_res, 1):
         m_txt = ocr_arbitrate.canonicalize_arabic_marks((m_res.get("text") or "").strip())
         if m_res.get("ok") and m_txt:
             labeled = f"[حاشية مخطوطة]: {m_txt}"
-            regions_out.append({"role": "notes", "text": labeled, "confidence": 94.0, "decision": "nuqta-manuscript-marginalia"})
+            regions_out.append({"role": "notes", "text": labeled, "confidence": None, "decision": "nuqta-manuscript-marginalia"})
             note_parts.append(labeled)
         else:
             review.append({"reason": "manuscript-note-unreadable", "note": idx})
@@ -752,10 +752,7 @@ def transcribe_manuscript_page(
     return {
         "text": full_combined,
         "regions": regions_out,
-        "model": vlm_meta.get("model", "Nuqta-Arabic-OCR-4B-Q4_K_M") + " + Paleographic-Band-Reader",
-        "backend": vlm_meta.get("backend", "vulkan_gpu"),
-        "device": vlm_meta.get("device", "Vulkan0"),
-        "device_name": vlm_meta.get("device_name", ""),
+        **vlm_local.combined_profile(vlm_results),
         "pass_used": f"manuscript_bands_{len(bands_y)}",
         "vlm_seconds": elapsed,
         "manuscript_bands": len(bands_y),

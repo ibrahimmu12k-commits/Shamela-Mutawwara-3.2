@@ -47,3 +47,32 @@ class ManuscriptReading(unittest.TestCase):
         self.assertEqual(result["review_queue"], [])
         self.assertEqual(result["text"].count("كلام مشترك"), 1)
         self.assertEqual(result["text"].count("توضيح"), 1)
+
+    def test_missing_profile_must_not_claim_vulkan_4b(self):
+        part = dict(ok=True, text="متن")
+        result = self.read([part, part, part])
+        self.assertNotIn("4B", result["model"])
+        self.assertNotIn("vulkan", result["backend"])
+
+    def test_mixed_profile_cannot_hide_cpu_note(self):
+        part = dict(ok=True, text="سطر", model="Nuqta-4B", backend="vulkan_gpu", device="Vulkan0")
+        note = dict(ok=True, text="حاشية", model="Nuqta-0.8B", backend="cpu", device="none")
+        result = self.read([part, part, note])
+        self.assertEqual(result["backend"], "mixed")
+        self.assertNotIn("4B", result["model"])
+
+    def test_near_match_cannot_delete_distinct_words(self):
+        lines = ["عن أبي عبد الله عليه السلام", "عن أبي عبيد الله عليه السلام"]
+        self.assertEqual(mr._deduplicate_band_seams(lines), lines)
+
+    def test_repeated_line_without_geometric_overlap_is_retained(self):
+        line = "قول متكرر في الأصل"
+        self.assertEqual(mr._deduplicate_band_seams([line, line], [(0, 20), (20, 40)]), [line, line])
+        self.assertEqual(mr._deduplicate_band_seams([line, "", line], [(0, 20), (15, 35), (30, 50)]),
+                         [line, line])
+
+    def test_different_marks_require_review(self):
+        review = []
+        lines = ["السطر الأول هنا", "السطر الأوّل هنا"]
+        self.assertEqual(mr._deduplicate_band_seams(lines, [(0, 25), (20, 45)], review), lines)
+        self.assertEqual(review, [{"reason": "manuscript-seam-difference", "band": 2}])

@@ -38,6 +38,16 @@ MMPROJ_4B_GGUF = _NUQTA_DIR / "nuqta-ocr-4b-mmproj-f16.gguf"
 MODEL_08B_GGUF = _NUQTA_DIR / "nuqta-ocr-0.8b-Q4_K_M.gguf"
 MMPROJ_08B_GGUF = _NUQTA_DIR / "nuqta-ocr-0.8b-mmproj-f16.gguf"
 
+def combined_profile(results):
+    """Only attribute a page to one backend when all contributing crops agree."""
+    fields = ("model", "backend", "device", "device_name")
+    profiles = {tuple(r.get(k) or "unknown" for k in fields)
+                for r in results if r.get("ok") and (r.get("text") or "").strip()}
+    if len(profiles) == 1:
+        return dict(zip(fields, profiles.pop()))
+    return dict.fromkeys(fields, "mixed" if profiles else "unknown")
+
+
 STRICT_VERBATIM_PROMPT = (
     "Transcribe the Arabic text in this image exactly as written. "
     "Include only the diacritics (tashkeel) that are visible in the image."
@@ -960,9 +970,9 @@ class NuqtaVLMManager:
             "raw_text": raw_text,
             "sanity_reason": reason,
             "pass_used": pass_used,
-            "model": prof.get("model_name", "Nuqta-Arabic-OCR-4B-Q4_K_M"),
-            "backend": prof.get("backend", "vulkan_gpu"),
-            "device": prof.get("device", "Vulkan0"),
+            "model": prof.get("model_name") or "unknown",
+            "backend": prof.get("backend") or "unknown",
+            "device": prof.get("device") or "unknown",
             "device_name": prof.get("device_name", ""),
             "n_slots": int(prof.get("n_slots") or self._n_slots or 1),
             "seconds": elapsed,

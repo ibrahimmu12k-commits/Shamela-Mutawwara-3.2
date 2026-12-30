@@ -533,7 +533,7 @@ def _run_vlm_full_page(
                 joined = "\n".join(parts)
                 ok, _ = ocr_arbitrate.is_vlm_sane(joined, rgb, reference_ocr_text=reference_ocr_text)
                 if ok and len(set(parts)) == len(parts):
-                    return dict(sections[0], text=joined, pass_used="dense_bands",
+                    return dict(sections[0], **vlm_local.combined_profile(sections), text=joined, pass_used="dense_bands",
                                 vlm_seconds=max(s["seconds"] for s in sections),
                                 regions=[dict(role="body", text=t, decision="nuqta-vlm-band")
                                          for t in parts])
@@ -564,10 +564,7 @@ def _run_vlm_full_page(
         return {
             "text": combined,
             "regions": regs,
-            "model": res_body["model"],
-            "backend": res_body["backend"],
-            "device": res_body["device"],
-            "device_name": res_body["device_name"],
+            **vlm_local.combined_profile([res_body, res_foot]),
             "pass_used": res_body["pass_used"],
             "vlm_seconds": round(max(res_body["seconds"], res_foot["seconds"]), 3),
         }
@@ -598,10 +595,7 @@ def _run_vlm_full_page(
         return {
             "text": combined,
             "regions": regs,
-            "model": res_r["model"],
-            "backend": res_r["backend"],
-            "device": res_r["device"],
-            "device_name": res_r["device_name"],
+            **vlm_local.combined_profile([res_r, res_l]),
             "pass_used": res_r["pass_used"],
             "vlm_seconds": round(max(res_r["seconds"], res_l["seconds"]), 3),
         }
@@ -922,7 +916,7 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
                         **info,
                         text=ms_out["text"],
                         method="nuqta_vlm",
-                        confidence=None if ms_out["review_queue"] else 97.0,
+                        confidence=None,
                         words=[],
                     )
             except Exception as mexc:
@@ -1214,7 +1208,7 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
                     **info,
                     text=ms_out["text"],
                     method="nuqta_vlm",
-                    confidence=None if ms_out["review_queue"] else 97.0,
+                    confidence=None,
                     words=[],
                 )
         except Exception as mexc:
