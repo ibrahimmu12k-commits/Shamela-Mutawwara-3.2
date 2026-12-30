@@ -3,17 +3,15 @@
 
 Pipeline:
 1. Back up baseline `nuqta-ocr-4b-Q4_K_M.gguf` and benchmark it via `llama-server.exe` (Vulkan0 RTX 4050)
-   on a stratified 160-sample held-out test suite (real manuscripts, paleographic bands, kashida poetry,
+   on the cleaned 512-sample held-out test suite (real manuscripts, paleographic bands, kashida poetry,
    stacked diacritics, miniature honorific ligatures, shadda-kashida, and clean print).
 2. Shut down `llama-server.exe`, load `SalahALHaismawi/Nuqta-Arabic-OCR-4B` (`Qwen3_5ForConditionalGeneration`)
    in 4-bit NF4 with frozen ViT/projector and attach Rank-24 LoRA adapters across all 34 hybrid Gated-DeltaNet
    & Full-Attention decoder layers (`q/k/v/o_proj`, `in_proj_qkv/z`, `out_proj`, `gate/up/down_proj`).
 3. Train with assistant-only cross-entropy loss (ending strictly on `<|im_end|>` to eliminate runaway loops),
    8-bit PagedAdamW, cosine LR schedule, and validation checkpoint selection.
-4. Merge best LoRA weights cleanly into BF16 safetensors, convert to F16 GGUF via `convert_hf_to_gguf.py`
-   (commit `26d4e0308` matching bundled `llama-server` b13714), quantize to `Q4_K_M` via `llama-quantize.exe`,
-   deploy to `D:/Shamela-Mutawwara-3.2/ext_runtime/ocr_core/models/nuqta/nuqta-ocr-4b-Q4_K_M.gguf`,
-   and re-run the exact same 160-sample held-out test benchmark on Vulkan0!
+4. Merge best LoRA weights into BF16, convert to BF16 GGUF, and quantize to Q4_K_M.
+   Evaluate the candidate before replacing the active file.
 """
 from __future__ import annotations
 
@@ -41,8 +39,8 @@ from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3_5ForConditiona
 
 sys.path.insert(0, r"D:\shamela-3.2-training\waraqa_pkg\extracted")
 sys.path.insert(0, r"D:\shamela-3.2-training\waraqa_train_src")
-from waraqa.alphabet import base_text, strip_diacritics
-from reader import edit_distance
+from waraqa.alphabet import base_text
+from model_checks import atomic_copy, fingerprint, require_dataset, nuqta_improves, completion
 from rapidfuzz.distance import Levenshtein as Lev
 from train_waraqa import extract_diacritic_sequence
 
@@ -118,6 +116,8 @@ def _free_port() -> int:
 
 def benchmark_gguf_via_llama_server(gguf_path: Path, eval_items: list[dict], tag: str) -> dict:
     """Benchmark a `Nuqta-4B` GGUF checkpoint end-to-end using Shamela's actual `llama-server.exe` on Vulkan0."""
+    if not eval_items:
+        raise ValueError("Empty Nuqta benchmark")
     port = _free_port()
     cmd = [
         str(LLAMA_SERVER_EXE),
@@ -206,11 +206,8 @@ def benchmark_gguf_via_llama_server(gguf_path: Path, eval_items: list[dict], tag
             conn.request("POST", "/v1/chat/completions", body=payload, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             raw_body = resp.read()
-            res = json.loads(raw_body.decode("utf-8", errors="replace"))
-            choice = (res.get("choices") or [{}])[0]
-            if choice.get("finish_reason") == "length":
-                loops += 1
-            pred = ((choice.get("message") or {}).get("content") or "").strip()
+            pred, truncated = completion(resp.status, raw_body)
+            loops += int(truncated)
             if "</think>" in pred:
                 pred = pred.split("</think>", 1)[-1].strip()
 
@@ -235,6 +232,8 @@ def benchmark_gguf_via_llama_server(gguf_path: Path, eval_items: list[dict], tag
         summary = {
             "tag": tag,
             "samples": len(eval_items),
+            "errors": strict_err,
+            "characters": strict_tot,
             "seconds": round(dt, 1),
             "cer_strict_pct": round(100.0 * strict_err / max(1, strict_tot), 3),
             "cer_base_pct": round(100.0 * base_err / max(1, base_tot), 3),
@@ -270,21 +269,15 @@ def prepare_vlm_sample(processor: AutoProcessor, item: dict, device: str) -> dic
             {"type": "text", "text": item["prompt"]},
         ],
     }
-    asst_msg = {
-        "role": "assistant",
-        "content": item["text"],
-    }
     prompt_str = processor.apply_chat_template(
         [user_msg],
         tokenize=False,
         add_generation_prompt=True,
         enable_thinking=False,
     )
-    full_str = processor.apply_chat_template(
-        [user_msg, asst_msg],
-        tokenize=False,
-        add_generation_prompt=False,
-    ).rstrip("\n")  # End directly on `<|im_end|>` so EOS receives direct supervision!
+    # Build the exact inference prefix once. A second chat-template pass can
+    # change the thinking prefix and expose prompt tokens to the training loss.
+    full_str = prompt_str + item["text"] + "<|im_end|>"
 
     prompt_inputs = processor(text=[prompt_str], images=[im], return_tensors="pt")
     full_inputs = processor(text=[full_str], images=[im], return_tensors="pt")
@@ -297,12 +290,10 @@ def prepare_vlm_sample(processor: AutoProcessor, item: dict, device: str) -> dic
         return None
     # Verify prefix tokens match 100%
     if not torch.equal(p_ids[0], f_ids[0, :p_len]):
-        # Fallback: locate exact `<think>\n\n</think>\n\n` end in token sequence
-        mismatch = (p_ids[0] != f_ids[0, :p_len]).nonzero(as_tuple=False)
-        if len(mismatch) > 0:
-            p_len = int(mismatch[0].item())
-            if f_len <= p_len:
-                return None
+        raise ValueError("Assistant prefix does not match the inference template")
+    end_id = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
+    if f_ids[0, -1].item() != end_id:
+        raise ValueError("Missing assistant end token")
 
     labels = f_ids.clone()
     labels[:, :p_len] = -100
@@ -321,31 +312,37 @@ def evaluate_val_loss(model, processor: AutoProcessor, val_items: list[dict], de
             continue
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             out = model(**batch)
-        if torch.isfinite(out.loss):
-            losses.append(float(out.loss.item()))
+        if not torch.isfinite(out.loss):
+            raise FloatingPointError("Nonfinite validation loss")
+        losses.append(float(out.loss.item()))
     model.train()
-    return float(np.mean(losses)) if losses else float("inf")
+    if not losses:
+        raise ValueError("No usable Nuqta validation samples")
+    return float(np.mean(losses))
 
 
 def main() -> int:
     t_start = time.perf_counter()
     seed = 20260402
-    rng = random.Random(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
 
+    if not torch.cuda.is_available():
+        raise RuntimeError("Nuqta NF4 training requires CUDA")
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     baseline_backup = BACKUP_DIR / "nuqta-ocr-4b-Q4_K_M_baseline.gguf"
     if DEPLOY_GGUF.is_file() and not baseline_backup.is_file():
         print(f"[backup] Backing up baseline Nuqta-4B GGUF to {baseline_backup}...", flush=True)
-        shutil.copy2(DEPLOY_GGUF, baseline_backup)
+        atomic_copy(DEPLOY_GGUF, baseline_backup)
+    current_hash = fingerprint(DEPLOY_GGUF)
 
     train_all = load_jsonl(DATA_DIR / "train.jsonl")
     val_all = load_jsonl(DATA_DIR / "val.jsonl")
     test_all = load_jsonl(DATA_DIR / "test.jsonl")
 
-    eval_test_subset = select_stratified(test_all, 140, random.Random(seed + 1))
+    require_dataset("nuqta", {"train": len(train_all), "val": len(val_all), "test": len(test_all)})
+    eval_test_subset = test_all
     val_subset = select_stratified(val_all, 90, random.Random(seed + 2))
     train_subset = select_stratified(train_all, 2400, random.Random(seed + 3))
     print(
@@ -356,6 +353,13 @@ def main() -> int:
 
     # 1. Benchmark Baseline GGUF via Vulkan0 `llama-server.exe` BEFORE Training
     before_bench = benchmark_gguf_via_llama_server(baseline_backup, eval_test_subset, "BEFORE_QLORA")
+
+    active_bench = before_bench
+    if current_hash != fingerprint(baseline_backup):
+        active_bench = benchmark_gguf_via_llama_server(DEPLOY_GGUF, eval_test_subset, "ACTIVE")
+    (RUN_DIR / "before_nuqta.json").write_text(json.dumps({
+        "original": before_bench, "active": active_bench,
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     # 2. Load 4-Bit NF4 Base Model + Attach Rank-24 LoRA on All 34 Decoder Layers
     print("\n=== Loading Nuqta-Arabic-OCR-4B in 4-bit NF4 for QLoRA Fine-Tuning on RTX 4050 ===", flush=True)
@@ -390,6 +394,7 @@ def main() -> int:
         lora_alpha=48,
         lora_dropout=0.05,
         bias="none",
+        exclude_modules=r".*\.visual\..*",
         target_modules=[
             "q_proj",
             "k_proj",
@@ -412,7 +417,8 @@ def main() -> int:
 
     # Step-0 verification of assistant-only masking
     sample_check = prepare_vlm_sample(processor, train_subset[0], "cuda")
-    assert sample_check is not None, "Step-0 sample encoding failed"
+    if sample_check is None:
+        raise ValueError("Step-0 sample encoding failed")
     n_sup = int((sample_check["labels"] != -100).sum().item())
     print(f"[verify] Step-0 sequence len={sample_check['input_ids'].shape[1]}, supervised assistant tokens={n_sup}", flush=True)
     del sample_check
@@ -442,25 +448,29 @@ def main() -> int:
     t_train0 = time.perf_counter()
     history: list[dict] = [{"step": 0, "val_loss": round(val_loss_0, 4)}]
 
+    pending = 0
+    trained = 0
     for idx, item in enumerate(train_subset):
-        try:
-            batch = prepare_vlm_sample(processor, item, "cuda")
-        except Exception:
-            batch = None
-        if batch is None:
-            continue
-
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            out = model(**batch)
-            loss = out.loss / grad_accum
-
-        if torch.isfinite(loss):
+        batch = prepare_vlm_sample(processor, item, "cuda")
+        if batch is not None:
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(**batch)
+                loss = out.loss / grad_accum
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Nonfinite training loss at sample {idx}")
             loss.backward()
             running_loss += float(out.loss.item())
             running_cnt += 1
-        del batch, out, loss
+            pending += 1
+            trained += 1
+            del batch, out, loss
 
-        if (idx + 1) % grad_accum == 0 or (idx + 1) == len(train_subset):
+        if pending and (pending == grad_accum or idx + 1 == len(train_subset)):
+            if pending < grad_accum:
+                for param in trainable_params:
+                    if param.grad is not None:
+                        param.grad.mul_(grad_accum / pending)
+            pending = 0
             if opt_step < warmup_steps:
                 lr = max_lr * (opt_step + 1) / warmup_steps
             else:
@@ -498,6 +508,16 @@ def main() -> int:
                     flush=True,
                 )
 
+    if not trained:
+        raise ValueError("No usable Nuqta training samples")
+    if history[-1]["step"] != opt_step:
+        v_loss = evaluate_val_loss(model, processor, val_subset, "cuda")
+        improved = v_loss < best_val_loss
+        if improved:
+            best_val_loss = v_loss
+            model.save_pretrained(str(best_adapter_dir))
+        history.append({"step": opt_step, "val_loss": round(v_loss, 4), "best": improved})
+
     # Free all GPU memory cleanly before CPU BF16 merge & GGUF quantization
     del model, optimizer, trainable_params
     gc.collect()
@@ -528,30 +548,32 @@ def main() -> int:
         if src.is_file():
             shutil.copy2(src, merged_dir / fn)
 
-    # 4. Convert Merged HF -> F16 GGUF -> Quantize to Q4_K_M -> Clean Temporary Intermediates
-    f16_gguf = RUN_DIR / "nuqta-ocr-4b-bf16.gguf"
+    # 4. Convert Merged HF -> BF16 GGUF -> Quantize to Q4_K_M -> Clean Temporary Intermediates
+    bf16_gguf = RUN_DIR / "nuqta-ocr-4b-bf16.gguf"
     q4_gguf = RUN_DIR / "nuqta-ocr-4b-Q4_K_M.gguf"
-    print(f"\n=== Converting Merged HF to BF16 GGUF ({f16_gguf}) ===", flush=True)
+    print(f"\n=== Converting Merged HF to BF16 GGUF ({bf16_gguf}) ===", flush=True)
     subprocess.run(
-        [sys.executable, str(CONVERTER_PY), str(merged_dir), "--outtype", "bf16", "--outfile", str(f16_gguf)],
+        [sys.executable, str(CONVERTER_PY), str(merged_dir), "--outtype", "bf16", "--outfile", str(bf16_gguf)],
         check=True,
     )
-    # Reclaim ~9.5 GB of merged_hf safetensors immediately now that f16_gguf is written!
+    # Reclaim ~9.5 GB of merged_hf safetensors immediately now that bf16_gguf is written!
     shutil.rmtree(merged_dir, ignore_errors=True)
 
-    print(f"\n=== Quantizing F16 GGUF -> Q4_K_M ({q4_gguf}) via llama-quantize.exe ===", flush=True)
+    print(f"\n=== Quantizing BF16 GGUF -> Q4_K_M ({q4_gguf}) via llama-quantize.exe ===", flush=True)
     subprocess.run(
-        [str(QUANTIZE_EXE), str(f16_gguf), str(q4_gguf), "Q4_K_M", "8"],
+        [str(QUANTIZE_EXE), str(bf16_gguf), str(q4_gguf), "Q4_K_M", "8"],
         check=True,
     )
-    f16_gguf.unlink(missing_ok=True)
+    bf16_gguf.unlink(missing_ok=True)
 
-    print(f"[deploy] Deploying fine-tuned Q4_K_M GGUF ({q4_gguf.stat().st_size / 1e9:.2f} GB) -> {DEPLOY_GGUF}", flush=True)
-    shutil.copy2(q4_gguf, DEPLOY_GGUF)
-    q4_gguf.unlink(missing_ok=True)
-
-    # 5. Benchmark Fine-Tuned Deployed GGUF via Vulkan0 `llama-server.exe` AFTER Training!
-    after_bench = benchmark_gguf_via_llama_server(DEPLOY_GGUF, eval_test_subset, "AFTER_QLORA")
+    # Benchmark the exact quantized candidate while the installed file stays intact.
+    after_bench = benchmark_gguf_via_llama_server(q4_gguf, eval_test_subset, "AFTER_QLORA")
+    deployed = (nuqta_improves(before_bench, after_bench)
+                and nuqta_improves(active_bench, after_bench))
+    if fingerprint(DEPLOY_GGUF) != current_hash:
+        raise RuntimeError("Active GGUF changed during training")
+    if deployed:
+        atomic_copy(q4_gguf, DEPLOY_GGUF)
 
     report = {
         "model": "Nuqta-Arabic-OCR-4B-Shamela-3.2-Q4_K_M",
@@ -560,12 +582,16 @@ def main() -> int:
         "deployed_size_mb": round(DEPLOY_GGUF.stat().st_size / (1024 * 1024), 1),
         "val_loss_before": round(val_loss_0, 4),
         "val_loss_best": round(best_val_loss, 4),
+        "deployed": deployed, "trained_samples": trained,
+        "skipped_samples": len(train_subset) - trained,
+        "active_benchmark": active_bench,
         "before_benchmark": before_bench,
         "after_benchmark": after_bench,
         "history": history,
     }
     (RUN_DIR / "metrics_nuqta.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("\n=== Step 4 Nuqta-4B QLoRA Fine-Tuning, GGUF Quantization & Deployment Complete! ===", flush=True)
+    q4_gguf.unlink()
+    print(f"[Nuqta] deployed={deployed}", flush=True)
     print(json.dumps(report, ensure_ascii=False, indent=2), flush=True)
     return 0
 

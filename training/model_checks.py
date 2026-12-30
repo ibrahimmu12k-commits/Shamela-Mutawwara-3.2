@@ -85,3 +85,24 @@ def atomic_copy(source: Path, destination: Path) -> None:
         os.replace(staged, destination)
     finally:
         staged.unlink(missing_ok=True)
+
+
+def completion(status: int, body: bytes) -> tuple[str, bool]:
+    """Do not silently score transport or server failures as OCR mistakes."""
+    if status != 200:
+        raise RuntimeError(f"llama-server returned HTTP {status}")
+    result = json.loads(body)
+    choices = result.get("choices")
+    if result.get("error") or not choices:
+        raise ValueError("Missing llama-server completion")
+    choice = choices[0]
+    content = choice["message"]["content"]
+    reason = choice.get("finish_reason")
+    if not isinstance(content, str) or reason not in ("stop", "length"):
+        raise ValueError("Invalid llama-server completion")
+    return content.strip(), reason == "length"
+
+
+def nuqta_improves(before: dict, after: dict) -> bool:
+    return (improves({"test": before}, {"test": after}, ("test",))
+            and after["length_loops"] <= before["length_loops"])

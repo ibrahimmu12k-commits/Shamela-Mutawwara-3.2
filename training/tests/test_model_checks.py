@@ -46,6 +46,20 @@ class ModelChecks(unittest.TestCase):
         for result in checks.benchmark_onnx(Reader(), data).values():
             self.assertEqual((result["errors"], result["characters"]), (3, 4))
 
+    def test_reject_failed_server_instead_of_scoring_it(self):
+        for status, body in [(500, b"internal"), (200, b'{"error":"busy"}'),
+                             (200, b'{"choices":[]}')]:
+            with self.subTest(status=status), self.assertRaises((ValueError, RuntimeError)):
+                checks.completion(status, body)
+        valid = b'{"choices":[{"message":{"content":" "},"finish_reason":"length"}]}'
+        self.assertEqual(checks.completion(200, valid), ("", True))
+
+    def test_nuqta_must_improve_without_more_truncations(self):
+        before = dict(samples=512, errors=15, characters=900, length_loops=1)
+        self.assertFalse(checks.nuqta_improves(before, before))
+        self.assertFalse(checks.nuqta_improves(before, dict(before, errors=10, length_loops=2)))
+        self.assertTrue(checks.nuqta_improves(before, dict(before, errors=14)))
+
     def test_atomic_copy(self):
         with TemporaryDirectory() as directory:
             source, active = (Path(directory) / name for name in ("candidate", "active"))
