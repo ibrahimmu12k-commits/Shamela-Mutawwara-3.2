@@ -46,7 +46,7 @@ from shamela_ext import shamela_sync, txt_ingestor
 
 OCR_MODES = (
     ("smart_hybrid", "تلقائي هجين ذكي 3.2 (الأولوية للسرعة مع تدقيق الصفحات الصعبة والمخطوطات)"),
-    ("vlm_max", "دقة قصوى 3.2 للخطوط والتشكيل المعقد والمخطوطات القديمة (Nuqta-4B + Waraqa المدرَّبان)"),
+    ("vlm_max", "دقة قصوى 3.2 للخطوط والتشكيل المعقد والمخطوطات القديمة (Nuqta-4B + Waraqa)"),
     ("cpu_fast", "سريع اقتصادي (CPU متعدد الأنوية فقط — Qalam + Waraqa 3.2)"),
 )
 
