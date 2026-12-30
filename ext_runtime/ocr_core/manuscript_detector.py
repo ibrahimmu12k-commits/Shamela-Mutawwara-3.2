@@ -204,6 +204,7 @@ def _compute_raw_visual_plate_metrics(raw_gray: np.ndarray) -> dict[str, Any]:
 
     return {
         "inner_midtone_ratio": round(inner_midtone_ratio, 4),
+        "inner_dark_ratio": round(float((inner < 130).mean()), 4),
         "best_zone_midtone_ratio": round(best_zone_mid, 4),
         "inner_white_ratio": round(inner_white_ratio, 4),
         "bg_std": round(bg_std, 2),
@@ -318,6 +319,7 @@ def detect_manuscript_page(
     uncovered_image: bool = False,
     precomputed_waraqa_lines: list[dict[str, Any]] | None = None,
     skip_enabled_override: bool | None = None,
+    reading_probe: bool = False,
 ) -> dict[str, Any]:
     """Classify whether a page is a documentary manuscript facsimile plate to be skipped.
 
@@ -372,7 +374,11 @@ def detect_manuscript_page(
         or (vis["best_zone_midtone_ratio"] >= min_zone_mid and (pdf_images_count > 0 or vis["bg_std"] >= 10.0))
     )
 
-    if not has_photo_midtones:
+    # Bilevel microfilm has heavy, nearly black ink and very few midtones.
+    # Only broaden the reading probe. Never let this cue authorize skipping.
+    dense_scan = (reading_probe and pdf_images_count > 0 and vis["outer_white_margin"]
+                  and vis["inner_dark_ratio"] >= 0.08)
+    if not has_photo_midtones and not dense_scan:
         return {
             "is_manuscript": False,
             "reason": "clean_printed_background_veto",

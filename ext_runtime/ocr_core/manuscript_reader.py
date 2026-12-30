@@ -87,6 +87,7 @@ def is_manuscript_for_reading(
         uncovered_image=uncovered_image,
         precomputed_waraqa_lines=precomputed_waraqa_lines,
         skip_enabled_override=True,
+        reading_probe=True,
     )
     is_ms = bool(
         verdict.get("is_manuscript")
@@ -406,6 +407,7 @@ def _detect_nested_diagonal_marginalia(
     paper = int(np.percentile(cleaned, 86))
     marg_crops: list[np.ndarray] = []
 
+    wedges = []
     for i in range(len(diag_items)):
         if used[i]:
             continue
@@ -448,12 +450,31 @@ def _detect_nested_diagonal_marginalia(
             hx0, hy0, hx1, hy1 = (max(0, int(v)) for v in hb)
             wedge_mask[hy0:hy1, hx0:hx1] = 0
 
-        sub_clean = np.full((uy1 - uy0, ux1 - ux0), paper, dtype=np.uint8)
-        sub_mask = wedge_mask[uy0:uy1, ux0:ux1] > 0
+        # Distinct slope clusters can describe the same note. Merge their
+        # ink masks before deskewing, preserving dots outside the intersection.
+        ink = cv2.bitwise_and(wedge_mask, bin_inv)
+        if not cv2.countNonZero(ink):
+            continue
+        for index in range(len(wedges) - 1, -1, -1):
+            other = wedges[index]
+            common = cv2.countNonZero(cv2.bitwise_and(ink, other))
+            if common >= 0.5 * min(cv2.countNonZero(ink), cv2.countNonZero(other)):
+                ink = cv2.bitwise_or(ink, wedges.pop(index))
+        wedges.append(ink)
+
+    for ink in wedges:
+        mask = cv2.dilate(ink, np.ones((5, 5), np.uint8))
+        for hb in horiz_boxes:
+            hx0, hy0, hx1, hy1 = (max(0, int(v)) for v in hb)
+            mask[hy0:hy1, hx0:hx1] = 0
+        ux0, uy0, bw, bh = cv2.boundingRect(mask)
+        ux1, uy1 = ux0 + bw, uy0 + bh
+        sub_clean = np.full((bh, bw), paper, dtype=np.uint8)
+        sub_mask = mask[uy0:uy1, ux0:ux1] > 0
         sub_clean[sub_mask] = folio_gray[uy0:uy1, ux0:ux1][sub_mask]
         deskewed, _ang = _deskew_marginalia_crop(sub_clean, reader)
         marg_crops.append(deskewed)
-        cleaned[wedge_mask > 0] = paper
+        cleaned[mask > 0] = paper
 
     return cleaned, marg_crops
 
@@ -654,18 +675,22 @@ def transcribe_manuscript_page(
         })
 
     vlm_results = mgr.transcribe_many(tasks)
+    if len(vlm_results) != len(tasks):
+        raise ValueError("Incomplete manuscript batch")
     matn_res = vlm_results[:marg_start_idx]
     marg_res = vlm_results[marg_start_idx:]
 
     band_texts: list[str] = []
     vlm_meta: dict[str, Any] = {}
-    for (by0, by1), res in zip(bands_y, matn_res):
-        if not vlm_meta and res.get("model"):
-            vlm_meta = res
+    review = []
+    for band_idx, ((by0, by1), res) in enumerate(zip(bands_y, matn_res)):
         txt = (res.get("text") or "").strip()
         if res.get("ok") and txt:
+            if not vlm_meta:
+                vlm_meta = res
             band_texts.append(txt)
         else:
+            review.append({"reason": "manuscript-band-unreadable", "band": band_idx + 1})
             # Fine-tuned Waraqa line-level fallback for any unreadable/damaged band
             band_arr = matn_enh[by0:by1, :]
             b_boxes = sorted(turath.detect_lines(reader, band_arr), key=lambda b: (b[1] + b[3]) / 2.0)
@@ -683,10 +708,13 @@ def transcribe_manuscript_page(
                     if (r.text or "").strip() and float(r.confidence) >= 0.45
                 ]
                 if fb_lines:
+                    review[-1]["reason"] = "manuscript-band-waraqa"
                     band_texts.append("\n".join(fb_lines))
 
     deduped_bands = _deduplicate_band_seams(band_texts)
-    if not deduped_bands and not top_headers and not bot_captions:
+    # Printed captions alone or a wholly failed VLM pass must not count
+    # as a successful Nuqta manuscript. Allow the normal page path to retry.
+    if not deduped_bands or not vlm_meta:
         return None
 
     regions_out: list[dict[str, Any]] = []
@@ -707,12 +735,14 @@ def transcribe_manuscript_page(
         regions_out.append({"role": "body", "text": c_txt, "confidence": 98.0, "decision": "printed-plate-caption"})
         body_parts.append(c_txt)
 
-    for m_res in marg_res:
+    for idx, m_res in enumerate(marg_res, 1):
         m_txt = ocr_arbitrate.canonicalize_arabic_marks((m_res.get("text") or "").strip())
         if m_res.get("ok") and m_txt:
             labeled = f"[حاشية مخطوطة]: {m_txt}"
             regions_out.append({"role": "notes", "text": labeled, "confidence": 94.0, "decision": "nuqta-manuscript-marginalia"})
             note_parts.append(labeled)
+        else:
+            review.append({"reason": "manuscript-note-unreadable", "note": idx})
 
     full_combined = "\n".join(body_parts + note_parts).strip()
     if not full_combined:
@@ -730,4 +760,5 @@ def transcribe_manuscript_page(
         "vlm_seconds": elapsed,
         "manuscript_bands": len(bands_y),
         "marginalia_count": len(note_parts),
+        "review_queue": review,
     }

@@ -916,13 +916,13 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
                         engine_tier="nuqta_vlm",
                         vlm_pass=ms_out["pass_used"],
                         vlm_seconds=ms_out["vlm_seconds"],
-                        review_queue=[],
+                        review_queue=ms_out["review_queue"],
                     )
                     return dict(
                         **info,
                         text=ms_out["text"],
                         method="nuqta_vlm",
-                        confidence=97.0,
+                        confidence=None if ms_out["review_queue"] else 97.0,
                         words=[],
                     )
             except Exception as mexc:
@@ -1208,13 +1208,13 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
                     engine_tier="nuqta_vlm",
                     vlm_pass=ms_out["pass_used"],
                     vlm_seconds=ms_out["vlm_seconds"],
-                    review_queue=[],
+                    review_queue=ms_out["review_queue"],
                 )
                 return dict(
                     **info,
                     text=ms_out["text"],
                     method="nuqta_vlm",
-                    confidence=97.0,
+                    confidence=None if ms_out["review_queue"] else 97.0,
                     words=[],
                 )
         except Exception as mexc:
