@@ -60,3 +60,22 @@ class BookAudit(unittest.TestCase):
             for encoding in ("utf-8-sig", "utf-16"):
                 ref.write_bytes("خَطّ\r\nمتن".encode(encoding))
                 self.assertEqual(read_reference(ref), "خَطّ\nمتن")
+
+    def test_whole_book_metrics_keep_raw_marks_and_page_breaks(self):
+        report = audit(self.data, "خط\n\nنور", 3)
+        self.assertEqual((report["insertions"], report["deletions"], report["substitutions"]), (1, 0, 0))
+        self.assertEqual(report["wer_pct"], 50)
+        self.assertEqual(report["cer_no_tashkeel_pct"], 0)
+        self.assertEqual(report["cer_base_pct"], 0)
+        self.assertEqual(report["engine_counts"], {"nuqta_vlm": 1, "blank": 1, "waraqa": 1})
+
+    def test_deletions_and_substitutions_are_directional(self):
+        report = audit(self.data, "خطّ\n\nنار!", 3)
+        self.assertEqual((report["insertions"], report["deletions"], report["substitutions"]), (0, 1, 1))
+
+    def test_mixed_backend_requires_review(self):
+        self.data["pages"]["1"].update(model="mixed", provider="mixed")
+        report = audit(self.data, "خط\n\nنور", 3)
+        self.assertIn(1, report["outside_nuqta_4b"])
+        self.assertIn(1, report["vlm_without_verified_vulkan"])
+        self.assertIn(1, report["review_pages"])
