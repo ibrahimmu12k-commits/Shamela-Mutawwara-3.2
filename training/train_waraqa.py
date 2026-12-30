@@ -4,18 +4,20 @@
 Fine-tunes `D:/shamela-3.2-training/waraqa_base/pytorch/v1.safetensors` (11.78M CNN+Transformer+CTC)
 on the multi-pillar Arabic Heritage, Stacked Tashkeel, Kashida Poetry & Historical Manuscript dataset.
 Measures Before vs. After `Strict CER`, `No-Tashkeel CER`, `Base CER`, and `DER` (Diacritic Error Rate)
-across 4 strictly disjoint held-out benchmarks, then exports and verifies the production `v1.onnx`.
+across validation and four test splits, then exports and verifies the production `v1.onnx`.
 """
 from __future__ import annotations
 
 import json
 import math
 import random
-import shutil
+import os
 import sys
 import time
 import unicodedata
 from pathlib import Path
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
@@ -32,7 +34,6 @@ from reader import (
     Reader,
     collate_samples,
     decode_batch,
-    edit_distance,
     load_tsv_lines,
     load_warm_start,
     save_checkpoint,
@@ -40,6 +41,8 @@ from reader import (
     width_batches,
 )
 from quantize import export_fp16_weights
+from model_checks import (WARAQA_SPLITS, atomic_copy, benchmark_onnx, fingerprint,
+                          improves, read_labels)
 
 TRAIN_ROOT = Path(r"D:\shamela-3.2-training")
 BASE_SAFETENSORS = TRAIN_ROOT / "waraqa_base" / "pytorch" / "v1.safetensors"
@@ -91,6 +94,8 @@ def evaluate_detailed(
         x, widths, _, _ = collate_samples(samples, line_height)
         logprobs, lengths = model(x.to(device), widths.to(device))
         preds = decode_batch(logprobs, lengths, alphabet)
+        if len(preds) != len(samples):
+            raise ValueError("Incomplete Waraqa batch")
         for pred, (_, _, truth) in zip(preds, samples):
             if pred == truth:
                 exact_matches += 1
@@ -115,8 +120,8 @@ def evaluate_detailed(
 
     model.train()
     return {
-        "samples": len(lines),
-        "cer_strict_pct": round(100.0 * strict_err / max(1, strict_tot), 3),
+        "samples": len(lines), "errors": strict_err, "characters": strict_tot,
+        "cer_strict_pct": 100.0 * strict_err / max(1, strict_tot),
         "cer_no_tashkeel_pct": round(100.0 * nodiac_err / max(1, nodiac_tot), 3),
         "cer_base_pct": round(100.0 * base_err / max(1, base_tot), 3),
         "der_pct": round(100.0 * der_err / max(1, der_tot), 3) if der_tot > 0 else 0.0,
@@ -133,8 +138,18 @@ def main() -> int:
 
     RUN_DIR.mkdir(parents=True, exist_ok=True)
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    if DEPLOY_ONNX.is_file() and not (BACKUP_DIR / "v1_baseline.onnx").is_file():
-        shutil.copy2(DEPLOY_ONNX, BACKUP_DIR / "v1_baseline.onnx")
+    baseline = BACKUP_DIR / "v1_baseline.onnx"
+    if not baseline.is_file():
+        atomic_copy(DEPLOY_ONNX, baseline)
+    current_hash = fingerprint(DEPLOY_ONNX)
+    epoch2 = Path(__file__).with_name("waraqa-fp32-epoch2.safetensors")
+    resume_ckpt = RUN_DIR / "waraqa-fp32.safetensors"
+    if not resume_ckpt.exists():
+        atomic_copy(epoch2, resume_ckpt)
+    ctc_device = os.environ.get("WARAQA_CTC_DEVICE", "cpu")
+    if ctc_device not in ("cpu", "cuda"):
+        raise ValueError("WARAQA_CTC_DEVICE must be cpu or cuda")
+    print(f"[CTC] loss on {ctc_device}", flush=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     alphabet = list(DEFAULT_ALPHABET)
@@ -155,65 +170,54 @@ def main() -> int:
     base_model.to(device)
     print(f"[model] Baseline loaded from {BASE_SAFETENSORS}: {stats}", flush=True)
 
+    labels = read_labels(DATA_ROOT)
+    # Never reuse the cache from before the reference-book overlap was removed.
     cache_pt = RUN_DIR / "cached_waraqa_datasets.pt"
-    if cache_pt.is_file():
-        print(f"[data] Loading pre-decoded datasets from fast cache {cache_pt}...", flush=True)
-        cached = torch.load(cache_pt, weights_only=False)
-        train_lines = cached["train"]
-        val_lines = cached["val"]
-        test_hard = cached["test_hard"]
-        test_ms = cached["test_ms"]
-        test_print = cached["test_print"]
-        test_pats = cached["test_pats"]
+    manifest = {k: fingerprint(DATA_ROOT / k / "labels.tsv") for k in labels}
+    cached = torch.load(cache_pt, weights_only=False) if cache_pt.is_file() else {}
+    if cached.get("manifest") != manifest:
+        print("[data] Decoding cleaned splits...", flush=True)
+        datasets = {k: load_tsv_lines(DATA_ROOT / k, alphabet, line_height, max_width)
+                    for k in labels}
+        if any(not v for v in datasets.values()):
+            raise ValueError("No usable samples in one or more splits")
+        temp_cache = cache_pt.with_suffix(".pt.tmp")
+        torch.save({"manifest": manifest, "datasets": datasets}, temp_cache)
+        temp_cache.replace(cache_pt)
     else:
-        print("[data] Loading training, validation, and 4 disjoint test benchmarks...", flush=True)
-        train_lines = load_tsv_lines(DATA_ROOT / "train", alphabet, line_height, max_width)
-        val_lines = load_tsv_lines(DATA_ROOT / "val", alphabet, line_height, max_width)
-        test_hard = load_tsv_lines(DATA_ROOT / "test_hard_turath", alphabet, line_height, max_width)
-        test_ms = load_tsv_lines(DATA_ROOT / "test_manuscript", alphabet, line_height, max_width)
-        test_print = load_tsv_lines(DATA_ROOT / "test_print", alphabet, line_height, max_width)
-        test_pats = load_tsv_lines(DATA_ROOT / "test_patsocr", alphabet, line_height, max_width) if (DATA_ROOT / "test_patsocr" / "labels.tsv").is_file() else []
-        torch.save({
-            "train": train_lines,
-            "val": val_lines,
-            "test_hard": test_hard,
-            "test_ms": test_ms,
-            "test_print": test_print,
-            "test_pats": test_pats,
-        }, cache_pt)
+        datasets = cached["datasets"]
+    # Upstream may omit too-narrow CTC crops. Compare the full, unfiltered
+    # labels with ONNX below and account for every omission in the report.
+    omitted = {k: len(labels[k]) - len(datasets[k]) for k in labels}
+    if any(not datasets[k] or omitted[k] < 0 for k in labels):
+        raise ValueError("Invalid decoded dataset counts")
+    print(f"[data] excluded from CTC only: {omitted}", flush=True)
+    train_lines, val_lines = datasets["train"], datasets["val"]
 
-    print(
-        f"[data] train={len(train_lines)}, val={len(val_lines)}, "
-        f"test_hard_turath={len(test_hard)}, test_manuscript={len(test_ms)}, "
-        f"test_print={len(test_print)}, test_patsocr={len(test_pats)}",
-        flush=True,
-    )
+    def evaluate_all(reader):
+        return {k: evaluate_detailed(reader, datasets[k], alphabet, line_height, device, max_pixels)
+                for k in WARAQA_SPLITS}
 
-    # 1. Baseline Evaluation BEFORE Fine-Tuning (always measured on original v1.safetensors!)
-    before_metrics = {
-        "val": evaluate_detailed(base_model, val_lines, alphabet, line_height, device, max_pixels),
-        "test_hard_turath": evaluate_detailed(base_model, test_hard, alphabet, line_height, device, max_pixels),
-        "test_manuscript": evaluate_detailed(base_model, test_ms, alphabet, line_height, device, max_pixels),
-        "test_print": evaluate_detailed(base_model, test_print, alphabet, line_height, device, max_pixels),
-    }
-    if test_pats:
-        before_metrics["test_patsocr"] = evaluate_detailed(base_model, test_pats, alphabet, line_height, device, max_pixels)
+    before_metrics = evaluate_all(base_model)
+    del base_model
 
-    resume_ckpt = RUN_DIR / "waraqa-fp32.safetensors"
-    if resume_ckpt.is_file():
-        print(f"[resume] Resuming fine-tuning from saved checkpoint {resume_ckpt}!", flush=True)
-        model, _ = load_warm_start(
-            str(resume_ckpt),
-            alphabet,
-            line_height=line_height,
-            time_mask_prob=0.18,
-            d=384,
-            layers=6,
-            heads=6,
-        )
-        del base_model
+    def from_checkpoint(path):
+        reader, _ = load_warm_start(str(path), alphabet, line_height=line_height,
+                                    time_mask_prob=0.18, d=384, layers=6, heads=6)
+        return reader.to(device)
+
+    model = from_checkpoint(epoch2)
+    epoch2_metrics = evaluate_all(model)
+    if fingerprint(resume_ckpt) == fingerprint(epoch2):
+        start_metrics = epoch2_metrics
     else:
-        model = base_model
+        del model
+        model = from_checkpoint(resume_ckpt)
+        start_metrics = evaluate_all(model)
+    (RUN_DIR / "before_waraqa.json").write_text(json.dumps({
+        "labels": manifest, "baseline": before_metrics, "epoch2": epoch2_metrics,
+        "resume": start_metrics,
+    }, indent=2), encoding="utf-8")
 
     for m in model.modules():
         if isinstance(m, nn.BatchNorm2d):
@@ -232,8 +236,8 @@ def main() -> int:
         else:
             top_params.append(p)
 
-    base_lr_top = 1.05e-4 if (RUN_DIR / "waraqa-fp32.safetensors").is_file() else 1.35e-4
-    base_lr_stem = 4.5e-5 if (RUN_DIR / "waraqa-fp32.safetensors").is_file() else 5.5e-5
+    base_lr_top = 1.05e-4
+    base_lr_stem = 4.5e-5
     optimizer = torch.optim.AdamW(
         [
             {"params": stem_params, "lr": base_lr_stem, "base_lr": base_lr_stem},
@@ -261,8 +265,8 @@ def main() -> int:
 
     ema_decay = 0.995
     ema_state = {k: v.detach().float().clone() for k, v in model.state_dict().items()}
-    cur_start_val = evaluate_detailed(model, val_lines, alphabet, line_height, device, max_pixels)
-    best_val_cer = min(before_metrics["val"]["cer_strict_pct"], cur_start_val["cer_strict_pct"])
+    cur_start_val = start_metrics["val"]
+    best_val_cer = cur_start_val["cer_strict_pct"]
     print(f"[start] Starting val strict_CER = {cur_start_val['cer_strict_pct']:.2f}% (best_so_far={best_val_cer:.2f}%)", flush=True)
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
@@ -316,17 +320,19 @@ def main() -> int:
                 with torch.amp.autocast("cuda", dtype=torch.float16, enabled=(device == "cuda")):
                     logprobs, lengths = model(x.to(device, non_blocking=True), widths.to(device, non_blocking=True))
                 loss = F.ctc_loss(
-                    logprobs.transpose(0, 1).float(),
-                    targets.to(device, non_blocking=True),
-                    lengths,
-                    target_lengths.to(device, non_blocking=True),
+                    logprobs.transpose(0, 1).float().to(ctc_device),
+                    targets.to(ctc_device),
+                    lengths.to(ctc_device),
+                    target_lengths.to(ctc_device),
                     blank=0,
                     zero_infinity=True,
                 )
-                if torch.isfinite(loss):
-                    scaler.scale(loss / grad_accum).backward()
-                    total_loss += float(loss.item())
-                    n_micro += 1
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Nonfinite CTC loss in batch {m_idx}")
+                group_size = min(grad_accum, len(groups) - (m_idx // grad_accum) * grad_accum)
+                scaler.scale(loss.to(device) / group_size).backward()
+                total_loss += float(loss.item())
+                n_micro += 1
                 del x, widths, targets, target_lengths, logprobs, lengths, loss
 
                 if (m_idx + 1) % grad_accum == 0 or (m_idx + 1) == len(groups):
@@ -394,17 +400,10 @@ def main() -> int:
             flush=True,
         )
 
-    # 3. Restore Best Checkpoint & Evaluate AFTER Fine-Tuning across ALL 4 Benchmarks
+    # 3. Restore the best checkpoint and evaluate all five splits.
     model.load_state_dict(best_state)
     model.to(device)
-    after_metrics = {
-        "val": evaluate_detailed(model, val_lines, alphabet, line_height, device, max_pixels),
-        "test_hard_turath": evaluate_detailed(model, test_hard, alphabet, line_height, device, max_pixels),
-        "test_manuscript": evaluate_detailed(model, test_ms, alphabet, line_height, device, max_pixels),
-        "test_print": evaluate_detailed(model, test_print, alphabet, line_height, device, max_pixels),
-    }
-    if test_pats:
-        after_metrics["test_patsocr"] = evaluate_detailed(model, test_pats, alphabet, line_height, device, max_pixels)
+    after_metrics = evaluate_all(model)
     print("\n[AFTER FINE-TUNING METRICS]:", flush=True)
     for k, m in after_metrics.items():
         b = before_metrics[k]
@@ -421,26 +420,39 @@ def main() -> int:
     save_checkpoint(model, alphabet, line_height, max_width, fp32_onnx_path, "v1-shamela-3.2")
     fp16_onnx_path = RUN_DIR / "v1.onnx"
     export_fp16_weights(fp32_onnx_path, fp16_onnx_path, version="v1-shamela-3.2")
-    shutil.copy2(fp16_onnx_path, DEPLOY_ONNX)
+    # Score the actual FP16 file, not just its FP32 source. Release sessions
+    # before replacing the active model on Windows.
+    def score_onnx(path):
+        return benchmark_onnx(Waraqa(path, threads=4), labels)
 
-    # Verify ONNX Runtime session loads and decodes cleanly
-    ort_reader = Waraqa(DEPLOY_ONNX, threads=4)
-    sample_test_img = next((DATA_ROOT / "test_hard_turath" / "images").glob("*.png"))
-    sample_pred = ort_reader.read(sample_test_img)
-    print(f"[verify] ONNX Runtime loaded `{DEPLOY_ONNX}` (version={ort_reader.version}, size={DEPLOY_ONNX.stat().st_size/1e6:.2f} MB)", flush=True)
-    print(f"[verify] Sample ONNX decode: {sample_pred[:90]}", flush=True)
+    original = score_onnx(baseline)
+    active = original if current_hash == fingerprint(baseline) else score_onnx(DEPLOY_ONNX)
+    candidate = score_onnx(fp16_onnx_path)
+    checks = {
+        "pytorch": improves(before_metrics, after_metrics, WARAQA_SPLITS),
+        "onnx_original": improves(original, candidate, WARAQA_SPLITS),
+        "onnx_active": improves(active, candidate, WARAQA_SPLITS),
+    }
+    if fingerprint(DEPLOY_ONNX) != current_hash:
+        raise RuntimeError("Active ONNX changed during training")
+    deployed = all(checks.values())
+    if deployed:
+        atomic_copy(fp16_onnx_path, DEPLOY_ONNX)
 
     report = {
         "version": "v1-shamela-3.2",
         "elapsed_sec": round(time.perf_counter() - t0, 1),
         "deployed_onnx": str(DEPLOY_ONNX),
         "deployed_size_mb": round(DEPLOY_ONNX.stat().st_size / 1e6, 2),
+        "deployed": deployed, "checks": checks, "ctc_device": ctc_device,
+        "ctc_omitted": omitted, "labels": manifest, "epoch2": epoch2_metrics, "resume": start_metrics,
+        "onnx_original": original, "onnx_active": active, "onnx_candidate": candidate,
         "before": before_metrics,
         "after": after_metrics,
         "history": history,
     }
     (RUN_DIR / "metrics_waraqa.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    print("=== Step 3 Waraqa Fine-Tuning & Deployment Complete! ===", flush=True)
+    print(f"[Waraqa] deployed={deployed} checks={checks}", flush=True)
     return 0
 
 
