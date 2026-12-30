@@ -1,17 +1,16 @@
 {
-  "elapsed_sec": 463.37,
-  "fonts_count": 50,
-  "waraqa_counts": {
-    "train": 19237,
-    "val": 1634,
-    "test_hard_turath": 994,
-    "test_manuscript": 720,
-    "test_print": 260
-  },
-  "nuqta_counts": {
-    "train": 5280,
-    "val": 460,
-    "test": 500
-  },
-  "test_book_113353_excluded": true
+ "waraqa": {
+  "train": 22243,
+  "val": 1939,
+  "test_hard_turath": 911,
+  "test_manuscript": 699,
+  "test_print": 684,
+  "test_patsocr": 500
+ },
+ "nuqta": {
+  "train": 5519,
+  "val": 471,
+  "test": 512
+ },
+ "filter": "removed lines sharing any 8-gram (diacritics-stripped) with تواتر القرآن.txt; removed non-Arabic/empty"
 }

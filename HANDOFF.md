@@ -17,3 +17,7 @@ Base: Shamela-Mutawwara-3.1 (NEVER modify it). Target: `D:\Shamela-Mutawwara-3.2
 
 ## Rules
 Accuracy over speed; Arabic replies; never touch 3.1; keep Layer 2 immutable; never delete `library.zip.orig`; no secrets in git; files <100MB (gguf ignored).
+## Dataset audit (post-hoc, done after handoff v1)
+Audit of all 9 splits: every image exists, UTF-8 text valid (no U+FFFD), Arabic ratio OK.
+Found contamination: lines sharing >=8-gram (diacritics stripped) with تواتر القرآن.txt (e.g. 1193 train, 95 val). These were REMOVED (backups in datasets/_backup_pre_dedup). Final counts: Waraqa train 22243, val 1939, hard_turath 911, manuscript 699, print 684, patsocr 500; Nuqta train 5519, val 471, test 512 (see training/dataset_summary.json).
+`cached_waraqa_datasets.pt` was deleted; train_waraqa.py rebuilds it (~minutes) from labels.tsv. The epoch-2 checkpoint was trained on the pre-dedup data (minor contamination): re-evaluate it, and keep leakage in mind when reporting 113353 results.
