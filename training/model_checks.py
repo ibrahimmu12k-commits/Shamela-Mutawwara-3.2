@@ -37,19 +37,40 @@ def read_labels(root: Path) -> dict[str, list[tuple[Path, str]]]:
     return splits
 
 
-def benchmark_onnx(reader, splits: dict) -> dict:
+def benchmark_onnx(reader, splits: dict, *, detailed=False) -> dict:
+    if detailed:
+        from waraqa.alphabet import base_text, strip_diacritics
+        from train_waraqa import extract_diacritic_sequence
+        import unicodedata
     result = {}
     for name in WARAQA_SPLITS:
         rows = splits[name]
         errors = chars = 0
+        exact = base = base_n = plain = plain_n = marks = marks_n = 0
         for image, truth in rows:
             pred = reader.read(image)
             errors += Levenshtein.distance(pred, truth)
             chars += len(truth)
+            if detailed:
+                exact += pred == truth
+                base += Levenshtein.distance(base_text(truth), base_text(pred))
+                base_n += max(1, len(base_text(truth)))
+                plain += Levenshtein.distance(strip_diacritics(truth), strip_diacritics(pred))
+                plain_n += max(1, len(strip_diacritics(truth)))
+                if sum(bool(unicodedata.combining(c)) for c in truth) >= 3:
+                    a, b = (extract_diacritic_sequence(t).split("|") for t in (truth, pred))
+                    marks += Levenshtein.distance(a, b if b != [""] else [])
+                    marks_n += len(a)
         result[name] = {
             "samples": len(rows), "errors": errors, "characters": chars,
             "cer_strict_pct": 100 * errors / chars,
         }
+        if detailed:
+            result[name].update(exact_line_acc_pct=100 * exact / len(rows),
+                                cer_base_pct=100 * base / base_n,
+                                cer_no_tashkeel_pct=100 * plain / plain_n,
+                                der_pct=100 * marks / marks_n if marks_n else None)
+            print(f"[onnx] {name} {len(rows)} rows, {errors} errors", flush=True)
     return result
 
 

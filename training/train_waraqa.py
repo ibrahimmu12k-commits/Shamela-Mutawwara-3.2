@@ -29,7 +29,8 @@ sys.path.insert(0, r"D:\shamela-3.2-training\waraqa_pkg\extracted")
 sys.path.insert(0, r"D:\shamela-3.2-training\waraqa_train_src")
 
 from waraqa.alphabet import DEFAULT_ALPHABET, base_text, strip_diacritics
-from waraqa.ocr import MAX_WIDTH, Waraqa
+from waraqa.ocr import MAX_WIDTH, Waraqa, preprocess
+from split_guard import filtered_training, selection_guards
 from reader import (
     Reader,
     collate_samples,
@@ -171,9 +172,18 @@ def main() -> int:
     print(f"[model] Baseline loaded from {BASE_SAFETENSORS}: {stats}", flush=True)
 
     labels = read_labels(DATA_ROOT)
+    guard, selection = selection_guards(DATA_ROOT.parent)
+    train_folder = RUN_DIR / "disjoint"
+    labels["train"] = filtered_training(train_folder, labels["train"], guard)
+    validation_ids = [i for i, (_, t) in enumerate(labels["val"]) if not selection.excludes(t)]
+    if not validation_ids:
+        raise ValueError("No independent validation samples")
+    print(f"[guard] training={len(labels['train'])}, selection={len(validation_ids)}", flush=True)
     # Never reuse the cache from before the reference-book overlap was removed.
     cache_pt = RUN_DIR / "cached_waraqa_datasets.pt"
     manifest = {k: fingerprint(DATA_ROOT / k / "labels.tsv") for k in labels}
+    manifest["filtered"] = fingerprint(train_folder / "labels.tsv")
+    manifest["selection"] = validation_ids
     progress = RUN_DIR / "training-progress.pt"
     run = {
         "format": 1, "labels": manifest, "epoch2": fingerprint(epoch2),
@@ -184,8 +194,15 @@ def main() -> int:
     cached = torch.load(cache_pt, weights_only=False) if cache_pt.is_file() else {}
     if cached.get("manifest") != manifest:
         print("[data] Decoding cleaned splits...", flush=True)
-        datasets = {k: load_tsv_lines(DATA_ROOT / k, alphabet, line_height, max_width)
-                    for k in labels}
+        datasets = {"train": load_tsv_lines(train_folder, alphabet, line_height, max_width)}
+        # Inference needs no CTC targets. Keep even narrow or out-of-alphabet references.
+        for k in WARAQA_SPLITS:
+            datasets[k] = []
+            for image, truth in labels[k]:
+                ink = preprocess(image, line_height=line_height, max_width=max_width)
+                pixels = np.clip(np.rint(ink * 255), 0, 255).astype(np.uint8)
+                datasets[k].append((pixels, [], truth))
+            print(f"[data] {k}: {len(datasets[k])}", flush=True)
         if any(not v for v in datasets.values()):
             raise ValueError("No usable samples in one or more splits")
         temp_cache = cache_pt.with_suffix(".pt.tmp")
@@ -193,13 +210,13 @@ def main() -> int:
         temp_cache.replace(cache_pt)
     else:
         datasets = cached["datasets"]
-    # Upstream may omit too-narrow CTC crops. Compare the full, unfiltered
-    # labels with ONNX below and account for every omission in the report.
+    # Only the training loader can drop rows that have no usable CTC target.
     omitted = {k: len(labels[k]) - len(datasets[k]) for k in labels}
     if any(not datasets[k] or omitted[k] < 0 for k in labels):
         raise ValueError("Invalid decoded dataset counts")
     print(f"[data] excluded from CTC only: {omitted}", flush=True)
-    train_lines, val_lines = datasets["train"], datasets["val"]
+    train_lines = datasets["train"]
+    val_lines = [datasets["val"][i] for i in validation_ids]
 
     def evaluate_all(reader):
         return {k: evaluate_detailed(reader, datasets[k], alphabet, line_height, device, max_pixels)
@@ -223,6 +240,8 @@ def main() -> int:
         del model
         model = from_checkpoint(resume_ckpt)
         start_metrics = evaluate_all(model)
+    if saved is None:
+        start_metrics["selection"] = evaluate_detailed(model, val_lines, alphabet, line_height, device)
     (RUN_DIR / "before_waraqa.json").write_text(json.dumps({
         "labels": manifest, "baseline": before_metrics, "epoch2": epoch2_metrics,
         "resume": start_metrics,
@@ -274,9 +293,9 @@ def main() -> int:
 
     ema_decay = 0.995
     ema_state = {k: v.detach().float().clone() for k, v in model.state_dict().items()}
-    cur_start_val = start_metrics["val"]
+    cur_start_val = start_metrics["selection"]
     best_val_cer = cur_start_val["cer_strict_pct"]
-    print(f"[start] Starting val strict_CER = {cur_start_val['cer_strict_pct']:.2f}% (best_so_far={best_val_cer:.2f}%)", flush=True)
+    print(f"[start] Starting independent validation strict_CER = {cur_start_val['cer_strict_pct']:.2f}% (best_so_far={best_val_cer:.2f}%)", flush=True)
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
@@ -299,6 +318,7 @@ def main() -> int:
     for epoch in range(3 + len(history), 3 + epochs):
         ep_t0 = time.perf_counter()
         model.train()
+        wait_seconds = 0.0
         for m in model.modules():
             if isinstance(m, nn.BatchNorm2d):
                 m.momentum = 0.02
@@ -330,7 +350,9 @@ def main() -> int:
                 next_submit += 1
 
             for m_idx in range(len(groups)):
+                wait_start = time.perf_counter()
                 x, widths, targets, target_lengths = q.popleft().result()
+                wait_seconds += time.perf_counter() - wait_start
                 if next_submit < len(groups):
                     q.append(pool.submit(_prep_batch, next_submit))
                     next_submit += 1
@@ -362,6 +384,11 @@ def main() -> int:
                     scaler.update()
                     optimizer.zero_grad()
                     global_step += 1
+                    if global_step % 25 == 0 or global_step == 1:
+                        print(f"[epoch {epoch}] step={global_step} rows={n_seen}/{len(train_lines)} "
+                              f"loss={total_loss/n_micro:.4f} lr={cur_lr:.2e} wait={wait_seconds:.1f}s "
+                              f"elapsed={time.perf_counter()-ep_t0:.1f}s "
+                              f"peakMiB={torch.cuda.max_memory_allocated()//1048576}", flush=True)
 
                     d_eff = min(ema_decay, (1.0 + global_step) / (10.0 + global_step))
                     with torch.no_grad():
@@ -442,10 +469,20 @@ def main() -> int:
     export_path.with_suffix(".safetensors").replace(resume_ckpt)
     fp16_onnx_path = RUN_DIR / "v1.onnx"
     export_fp16_weights(fp32_onnx_path, fp16_onnx_path, version="v1-shamela-3.2")
+    import onnx
+    onnx.checker.check_model(str(fp16_onnx_path))
+    graph = onnx.load(str(fp16_onnx_path))
+    dims = graph.graph.input[0].type.tensor_type.shape.dim
+    meta = {e.key: e.value for e in graph.metadata_props}
+    if (json.loads(meta["alphabet"]) != alphabet or len(alphabet) != 223
+            or dims[2].dim_value != 64 or not dims[3].dim_param
+            or not any(w.data_type == onnx.TensorProto.FLOAT16 for w in graph.graph.initializer)):
+        raise ValueError("Invalid FP16 Waraqa metadata, input or weights")
     # Score the actual FP16 file, not just its FP32 source. Release sessions
     # before replacing the active model on Windows.
     def score_onnx(path):
-        return benchmark_onnx(Waraqa(path, threads=4), labels)
+        print(f"[onnx] {path.name}", flush=True)
+        return benchmark_onnx(Waraqa(path, threads=4), labels, detailed=True)
 
     original = score_onnx(baseline)
     active = original if current_hash == fingerprint(baseline) else score_onnx(DEPLOY_ONNX)
@@ -460,6 +497,8 @@ def main() -> int:
     deployed = all(checks.values())
     if deployed:
         atomic_copy(fp16_onnx_path, DEPLOY_ONNX)
+        if fingerprint(DEPLOY_ONNX) != fingerprint(fp16_onnx_path):
+            raise RuntimeError("Published file does not match candidate")
 
     report = {
         "version": "v1-shamela-3.2",
@@ -471,6 +510,7 @@ def main() -> int:
         "onnx_original": original, "onnx_active": active, "onnx_candidate": candidate,
         "before": before_metrics,
         "after": after_metrics,
+        "training_rows": len(train_lines), "selection_rows": len(val_lines),
         "history": history,
     }
     (RUN_DIR / "metrics_waraqa.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
