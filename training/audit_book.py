@@ -1,0 +1,99 @@
+"""Run the isolated Shamela worker and audit complete scans against an unmodified UTF-8 reference."""
+from __future__ import annotations
+
+import argparse
+import json
+import subprocess
+from pathlib import Path
+
+from rapidfuzz.distance import Levenshtein
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ROOT / "ext_runtime"
+WORKER = [str(RUNTIME / "python" / "python.exe"), "src/shamela_ocr_worker.py"]
+RUN_DIR = Path(r"D:\shamela-3.2-training\runs\book_3.2")
+
+
+def audit(data: dict, reference: str, expected: int) -> dict:
+    pages = data["pages"]
+    if data["total_pages"] != expected or set(pages) != {str(i) for i in range(1, expected + 1)}:
+        raise ValueError("Incomplete page coverage or wrong scan")
+    if data["mode"] != "vlm_max" or data["skip_manuscripts"]:
+        raise ValueError("Expected vlm_max with manuscript reading enabled")
+    if not reference.strip():
+        raise ValueError("Empty reference")
+    blank, fallback, review, lines = [], [], [], []
+    for n in range(1, expected + 1):
+        record = pages[str(n)]
+        tier = record["engine_tier"]
+        text = record["text"]
+        if record["page"] != n or tier in ("error", "skipped_manuscript"):
+            raise ValueError(f"Missing or invalid page {n}")
+        if tier == "blank":
+            blank.append(n)
+        elif not text.strip():
+            raise ValueError(f"Empty OCR result on page {n}")
+        elif tier not in ("nuqta_vlm", "hybrid_vlm") or "4b" not in str(record.get("model")).lower():
+            fallback.append(n)
+        if record.get("review_queue") or record.get("flags"):
+            review.append(n)
+        lines.append(text)
+    # Raw, whole-file CER includes headers, notes, line breaks and pages
+    # absent from the reference. No normalization or edits to the source.
+    predicted = "\n".join(lines)
+    errors = Levenshtein.distance(reference, predicted)
+    return {
+        "pages": expected, "blank": blank, "outside_nuqta_4b": fallback,
+        "flagged_pages": review, "reference_characters": len(reference),
+        "ocr_characters": len(predicted), "edits": errors,
+        "raw_cer_pct": 100 * errors / len(reference),
+    }
+
+
+def check_profile(report: dict) -> None:
+    engines = report["engines"]
+    profile = report["selected_vlm_profile"]
+    if not (report["ok"] and engines["waraqa_ready"] and engines["nuqta_4b_gguf_ready"]
+            and engines["vlm_live_health"] and "4b" in str(profile["model_name"]).lower()
+            and "vulkan" in str(profile["backend"]).lower()):
+        raise RuntimeError("Waraqa or live Nuqta-4B Vulkan check failed")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--reference", type=Path, default=Path.home() / "OneDrive" / "Documents" /
+                        "Skydive" / "تواتر القرآن.txt")
+    parser.add_argument("--scan128", type=Path)
+    args = parser.parse_args()
+    reference = args.reference.read_text(encoding="utf-8-sig")
+    scans = [(126, next((ROOT / "pdf").rglob("113353.pdf")))]
+    scan128 = args.scan128
+    if scan128 is None:
+        uploads = Path.home() / ".gemini" / "antigravity" / "brain"
+        matches = list(uploads.glob("*/.user_uploaded/media_1798545472393_0d2cab00.pdf"))
+        if len(matches) == 1:
+            scan128 = matches[0]
+    if scan128:
+        scans.append((128, scan128.resolve(strict=True)))
+    else:
+        print("128-page scan not located. Auditing only the 126-page scan.", flush=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(WORKER + ["--command", "self-check", "--deep-vlm", "--mode", "vlm_max"],
+                          cwd=RUNTIME, capture_output=True, encoding="utf-8", errors="replace")
+    (RUN_DIR / "self-check.log").write_text(proc.stdout + proc.stderr, encoding="utf-8")
+    proc.check_returncode()
+    reports = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+    check_profile(next(item for item in reports if item.get("event") == "self_check"))
+    for count, path in scans:
+        result = RUN_DIR / f"pages-{count}.json"
+        subprocess.run(WORKER + ["--command", "extract-pages", "--pdf", str(path), "--pages", "all",
+                                 "--mode", "vlm_max", "--skip-manuscripts", "false",
+                                 "--out-json", str(result)], cwd=RUNTIME, check=True)
+        report = audit(json.loads(result.read_text(encoding="utf-8")), reference, count)
+        summary = json.dumps(report, ensure_ascii=False, indent=2)
+        (RUN_DIR / f"audit-{count}.json").write_text(summary, encoding="utf-8")
+        print(summary, flush=True)
+
+
+if __name__ == "__main__":
+    main()
