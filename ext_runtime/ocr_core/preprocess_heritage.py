@@ -439,6 +439,30 @@ def dense_page_cuts(gray):
     return cuts
 
 
+def _isolated_scan_dust(mask: np.ndarray, dpi: int) -> bool:
+    """Limit dust rejection to sparse, full-sheet scans. Never filter individual letters."""
+    h, w = mask.shape
+    mm = dpi / 25.4
+    if dpi < 100 or min(h, w) < 80 * mm:
+        return False
+    contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
+    if not 1 <= len(contours) <= 40:
+        return False
+    boxes = [cv2.boundingRect(c) for c in contours]
+    x, y, bw, bh = cv2.boundingRect(mask)
+    # One narrow deposit beyond the text area, with no other ink on the sheet.
+    if (x+bw < .03*w or x > .97*w) and bw <= round(mm) and bh <= round(2.8*mm):
+        return True
+    # Retain borderline strokes and close clusters (including tiny letter dots).
+    for i, (x, y, bw, bh) in enumerate(boxes):
+        if max(bw, bh) > .65*mm:
+            return False
+        for u, v, _, _ in boxes[:i]:
+            if max(abs(x-u), abs(y-v)) < 2.5*mm:
+                return False
+    return True
+
+
 def preprocess_page_image(
     pil_image: Image.Image,
     *,
@@ -467,10 +491,13 @@ def preprocess_page_image(
         gray = 255 - gray
         dark_inverted = True
 
-    # 3. Blank page fast check (ignores isolated 1-2px scanner dust specks while keeping sparse titles/numbers)
-    inner = gray[h // 12 : h * 11 // 12, w // 12 : w * 11 // 12] if min(h, w) >= 48 else gray
-    dark_ink_px = cv2.countNonZero(cv2.compare(gray, 205, cv2.CMP_LT))
-    is_blank = (int(inner.min()) >= 242 and int(gray.min()) >= 242) or (dark_ink_px <= 18)
+    # 3. Consider faint ink as well as dark ink. Test the unmodified sheet
+    # before any border removal; surface newly blank candidates for review.
+    ink = cv2.compare(gray, 242, cv2.CMP_LT)
+    count = cv2.countNonZero(ink)
+    dust = 18 < count <= 2.8 * (dpi / 25.4)**2 and _isolated_scan_dust(ink, dpi)
+    is_blank = count <= 18 or dust
+    del ink
     if is_blank:
         pil_g = Image.fromarray(gray)
         return HeritagePreprocessResult(
@@ -486,6 +513,7 @@ def preprocess_page_image(
             footnote_y=None,
             footnote_rule_confidence=0.0,
             is_blank=True,
+            diagnostics={"scanner_dust": dust},
             raw_gray=gray,
         )
 

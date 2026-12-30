@@ -857,6 +857,8 @@ def extract(path, n, info, layer, mode, *, skip_manuscripts=None):
     flags = info["flags"]
 
     if prep.is_blank and not layer.strip():
+        if prep.diagnostics.get("scanner_dust"):
+            flags.append("آثار مسح متناثرة في صفحة محتملة البياض، راجع الصورة")
         info["page_type"] = "blank"
         return dict(**info, text="", method="blank", engine_tier="blank", confidence=None, words=[])
 
