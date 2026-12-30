@@ -37,3 +37,26 @@ class BookAudit(unittest.TestCase):
             check_profile(status)
         status["selected_vlm_profile"]["model_name"] = "Nuqta-4B"
         check_profile(status)
+
+    def test_vulkan_fallback_and_manuscript_route_are_separate(self):
+        first = self.data["pages"]["1"]
+        first.update(provider="cpu", vlm_pass="manuscript_bands_6")
+        report = audit(self.data, "خط", 3)
+        self.assertEqual(report["vlm_without_verified_vulkan"], [1])
+        self.assertEqual(report["manuscript_pages"], [1])
+        first.update(provider="vulkan_gpu (Vulkan0)")
+        self.assertFalse(audit(self.data, "خط", 3)["vlm_without_verified_vulkan"])
+
+    def test_inconsistent_blank_page(self):
+        self.data["pages"]["2"]["text"] = "نص"
+        with self.assertRaises(ValueError):
+            audit(self.data, "خط", 3)
+
+    def test_reference_encoding_and_newlines(self):
+        from tempfile import TemporaryDirectory
+        from audit_book import read_reference
+        with TemporaryDirectory() as tmp:
+            ref = Path(tmp) / "reference.txt"
+            for encoding in ("utf-8-sig", "utf-16"):
+                ref.write_bytes("خَطّ\r\nمتن".encode(encoding))
+                self.assertEqual(read_reference(ref), "خَطّ\nمتن")

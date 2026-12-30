@@ -115,7 +115,7 @@ def _engine_bucket(res: dict) -> str:
     return "waraqa"
 
 
-def _hardware_display_info(mode: str = "smart_hybrid") -> dict:
+def _hardware_display_info(mode: str = "smart_hybrid", *, profile: dict | None = None) -> dict:
     tuning = ocr_tuning.get_config()
     ms_enabled = bool((tuning.get("manuscript_filter") or {}).get("enabled", True))
     if ocr_tuning.cpu_only(mode):
@@ -129,7 +129,7 @@ def _hardware_display_info(mode: str = "smart_hybrid") -> dict:
             "n_slots": 1,
             "manuscript_filter_enabled": ms_enabled,
         }
-    st = vlm_local.vlm_hardware_status()
+    st = vlm_local.vlm_hardware_status() if profile is None else profile
     backend = st.get("backend") or "cpu"
     dev_name = st.get("device_name") or st.get("device") or "CPU"
     n_slots = int(st.get("n_slots") or 1)
@@ -253,8 +253,11 @@ def cmd_self_check(deep_vlm: bool = False, quick: bool = False, mode: str = "sma
             if not vlm_prof.get("available"):
                 raise RuntimeError(vlm_prof.get("reason") or "Nuqta unavailable")
             mgr = vlm_local.get_manager()
-            mgr._ensure_started()
+            # Startup can fall back from 4B to 0.8B or CPU after the hardware
+            # probe. Capture the actual launched profile before shutting it down.
+            launched = mgr._ensure_started()
             vlm_live_health = mgr._health_ok()
+            vlm_prof = {**launched, "available": vlm_live_health}
         except Exception as exc:
             vlm_live_health = False
             issues["vlm"] = str(exc)
@@ -262,7 +265,7 @@ def cmd_self_check(deep_vlm: bool = False, quick: bool = False, mode: str = "sma
             vlm_local.shutdown_vlm_server()
 
     sig = "quick" if (quick and not deep_vlm) else turath.signature(mode, "ara")
-    hw = _hardware_display_info(mode)
+    hw = _hardware_display_info(mode, profile=vlm_prof)
     all_ok = not leaked and (waraqa_ok or tess_ok) and vlm_live_health is not False
 
     emit({
@@ -364,6 +367,7 @@ def cmd_extract_pages(
                     "engine_tier": res.get("engine_tier", res.get("method", "ocr")),
                     "model": res.get("model"),
                     "provider": res.get("provider"),
+                    "vlm_pass": res.get("vlm_pass"),
                     "confidence": res.get("confidence"),
                     "manuscript_filter": res.get("manuscript_filter"),
                     "ghost_ornaments_filtered": res.get("ghost_ornaments_filtered", 0),

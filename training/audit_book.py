@@ -23,6 +23,7 @@ def audit(data: dict, reference: str, expected: int) -> dict:
     if not reference.strip():
         raise ValueError("Empty reference")
     blank, fallback, review, lines = [], [], [], []
+    outside_vulkan, manuscripts = [], []
     for n in range(1, expected + 1):
         record = pages[str(n)]
         tier = record["engine_tier"]
@@ -30,20 +31,29 @@ def audit(data: dict, reference: str, expected: int) -> dict:
         if record["page"] != n or tier in ("error", "skipped_manuscript"):
             raise ValueError(f"Missing or invalid page {n}")
         if tier == "blank":
+            if text.strip():
+                raise ValueError(f"Nonempty text marked blank on page {n}")
             blank.append(n)
         elif not text.strip():
             raise ValueError(f"Empty OCR result on page {n}")
         elif tier not in ("nuqta_vlm", "hybrid_vlm") or "4b" not in str(record.get("model")).lower():
             fallback.append(n)
+        if tier in ("nuqta_vlm", "hybrid_vlm") and "vulkan" not in str(record.get("provider")).lower():
+            outside_vulkan.append(n)
+        if str(record.get("vlm_pass")).startswith("manuscript_bands_"):
+            manuscripts.append(n)
         if record.get("review_queue") or record.get("flags"):
             review.append(n)
         lines.append(text)
     # Raw, whole-file CER includes headers, notes, line breaks and pages
     # absent from the reference. No normalization or edits to the source.
     predicted = "\n".join(lines)
+    if not predicted.strip():
+        raise ValueError("All pages are empty")
     errors = Levenshtein.distance(reference, predicted)
     return {
         "pages": expected, "blank": blank, "outside_nuqta_4b": fallback,
+        "vlm_without_verified_vulkan": outside_vulkan, "manuscript_pages": manuscripts,
         "flagged_pages": review, "reference_characters": len(reference),
         "ocr_characters": len(predicted), "edits": errors,
         "raw_cer_pct": 100 * errors / len(reference),
@@ -59,13 +69,23 @@ def check_profile(report: dict) -> None:
         raise RuntimeError("Waraqa or live Nuqta-4B Vulkan check failed")
 
 
+def read_reference(path: Path) -> str:
+    with path.open("rb") as stream:
+        prefix = stream.read(2)
+    encoding = "utf-16" if prefix in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig"
+    text = path.read_text(encoding=encoding)
+    if not text.strip() or "\x00" in text:
+        raise ValueError("Empty or incorrectly encoded reference text")
+    return text
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reference", type=Path, default=Path.home() / "OneDrive" / "Documents" /
                         "Skydive" / "تواتر القرآن.txt")
     parser.add_argument("--scan128", type=Path)
     args = parser.parse_args()
-    reference = args.reference.read_text(encoding="utf-8-sig")
+    reference = read_reference(args.reference)
     scans = [(126, next((ROOT / "pdf").rglob("113353.pdf")))]
     scan128 = args.scan128
     if scan128 is None:
@@ -84,6 +104,7 @@ def main():
     proc.check_returncode()
     reports = [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
     check_profile(next(item for item in reports if item.get("event") == "self_check"))
+    incomplete = []
     for count, path in scans:
         result = RUN_DIR / f"pages-{count}.json"
         subprocess.run(WORKER + ["--command", "extract-pages", "--pdf", str(path), "--pages", "all",
@@ -93,6 +114,11 @@ def main():
         summary = json.dumps(report, ensure_ascii=False, indent=2)
         (RUN_DIR / f"audit-{count}.json").write_text(summary, encoding="utf-8")
         print(summary, flush=True)
+        if report["outside_nuqta_4b"] or report["vlm_without_verified_vulkan"]:
+            incomplete.append(count)
+    if incomplete:
+        raise RuntimeError(f"Review the saved reports. Some nonblank pages did not use verified "
+                           f"Nuqta-4B on Vulkan in scans {incomplete}")
 
 
 if __name__ == "__main__":
